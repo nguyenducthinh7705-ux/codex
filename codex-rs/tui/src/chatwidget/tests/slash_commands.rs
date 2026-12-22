@@ -3723,6 +3723,37 @@ async fn slash_memories_opens_memory_menu() {
 }
 
 #[tokio::test]
+async fn find_opens_local_search_without_sending_a_prompt() {
+    for (input, expected) in [("/find", ""), ("/find café menu", "café menu")] {
+        let (mut chat, mut rx, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
+        submit_composer_text(&mut chat, input);
+        let queries = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|event| match event {
+                AppEvent::OpenFindPicker(query) => Some(query),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(queries, vec![expected.to_owned()]);
+        assert!(ops.try_recv().is_err());
+        assert!(chat.bottom_pane.composer_text().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn find_preserves_the_draft_during_an_active_turn() {
+    for input in ["/find", "/find OAuth"] {
+        let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+        handle_turn_started(&mut chat, "turn-1");
+        submit_composer_text(&mut chat, input);
+        assert_eq!(chat.bottom_pane.composer_text(), input);
+        assert!(
+            !std::iter::from_fn(|| rx.try_recv().ok())
+                .any(|event| matches!(event, AppEvent::OpenFindPicker(_)))
+        );
+    }
+}
+
+#[tokio::test]
 async fn slash_resume_opens_picker_while_mcp_startup_is_running() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.bottom_pane.set_task_running(/*running*/ true);

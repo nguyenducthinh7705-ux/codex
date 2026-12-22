@@ -920,6 +920,9 @@ pub(crate) enum AppEvent {
     /// Open the resume picker inside the running TUI session.
     OpenResumePicker,
 
+    /// Search local conversation messages, optionally starting with a query from /find.
+    OpenFindPicker(String),
+
     /// Open the Claude Code migration picker inside the running TUI session.
     OpenExternalAgentConfigMigration,
 

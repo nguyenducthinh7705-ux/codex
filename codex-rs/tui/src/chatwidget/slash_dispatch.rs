@@ -235,7 +235,14 @@ impl ChatWidget {
         cmd: SlashCommand,
         source: SlashCommandDispatchSource,
     ) -> bool {
-        if matches!(cmd, SlashCommand::New | SlashCommand::Resume) {
+        if matches!(
+            cmd,
+            SlashCommand::New | SlashCommand::Resume | SlashCommand::Find
+        ) {
+            // Both forms of /find open a full-screen picker that cannot poll approvals.
+            if cmd == SlashCommand::Find && self.is_agent_turn_running() {
+                return true;
+            }
             // Only a started turn stays subscribed when navigating away.
             let busy = self.turn_lifecycle.is_running_or_admitted() || self.review.is_review_mode;
             let resumable =
@@ -304,8 +311,10 @@ impl ChatWidget {
             self.bottom_pane
                 .set_composer_text(String::new(), Vec::new(), Vec::new());
             self.bottom_pane.drain_pending_submission_state();
-            if matches!(cmd, SlashCommand::New | SlashCommand::Resume)
-                && self.composer_is_vim_enabled()
+            if matches!(
+                cmd,
+                SlashCommand::New | SlashCommand::Resume | SlashCommand::Find
+            ) && self.composer_is_vim_enabled()
             {
                 self.bottom_pane.enable_vim_in_insert_mode();
             }
@@ -407,6 +416,10 @@ impl ChatWidget {
             }
             SlashCommand::Resume => {
                 self.app_event_tx.send(AppEvent::OpenResumePicker);
+            }
+            SlashCommand::Find => {
+                self.app_event_tx
+                    .send(AppEvent::OpenFindPicker(String::new()));
             }
             SlashCommand::Fork => {
                 self.show_session_checkout_picker(ManagedWorktreeMode::Fork, /*name*/ None);
@@ -1247,6 +1260,10 @@ impl ChatWidget {
                     instructions: args,
                 }));
             }
+            SlashCommand::Find => {
+                self.app_event_tx
+                    .send(AppEvent::OpenFindPicker(trimmed.to_owned()));
+            }
             SlashCommand::Resume if !trimmed.is_empty() => {
                 self.app_event_tx
                     .send(AppEvent::ResumeSessionByIdOrName(args));
@@ -1499,6 +1516,7 @@ impl ChatWidget {
             | SlashCommand::Delete
             | SlashCommand::Clear
             | SlashCommand::Resume
+            | SlashCommand::Find
             | SlashCommand::Fork
             | SlashCommand::Init
             | SlashCommand::Compact

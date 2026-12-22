@@ -698,7 +698,7 @@ pub(crate) struct App {
     pending_startup_thread_start: bool,
     pending_server_version_notice: Option<crate::status::remote_connection::ServerVersionNotice>,
     /// Opens the session picker after event dispatch returns, with a fresh stack.
-    pending_open_resume_picker: bool,
+    pending_open_resume_picker: Option<crate::resume_picker::ResumePickerMode>,
     /// Runs a requested /cd after event dispatch returns, with a fresh stack.
     pending_working_directory_change: Option<working_directory::PendingWorkingDirectoryChange>,
     /// Starts worktree setup after the event handler returns, with a fresh stack.

@@ -661,7 +661,12 @@ impl App {
                 self.apply_raw_output_mode(tui, enabled, /*notify*/ false);
             }
             AppEvent::OpenResumePicker => {
-                self.pending_open_resume_picker = true;
+                self.pending_open_resume_picker =
+                    Some(crate::resume_picker::ResumePickerMode::Browse { show_all: false });
+            }
+            AppEvent::OpenFindPicker(query) => {
+                self.pending_open_resume_picker =
+                    Some(crate::resume_picker::ResumePickerMode::Find(query));
             }
             AppEvent::RetryCloudTask(key) => self.retry_cloud_task(key),
             AppEvent::FocusCloudTask(_)

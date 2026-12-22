@@ -446,7 +446,7 @@ impl ChatComposer {
             .collect()
     }
 
-    fn case_insensitive_match_ranges(
+    pub(crate) fn case_insensitive_match_ranges(
         text: &str,
         query: &str,
         prefix_len: usize,
