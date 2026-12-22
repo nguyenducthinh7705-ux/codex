@@ -78,6 +78,7 @@ use uuid::Uuid;
 
 mod archive;
 mod catalog;
+mod find;
 mod layout;
 mod page_loading;
 mod sources;
@@ -155,6 +156,12 @@ pub enum SessionSelection {
 pub enum SessionPickerAction {
     Resume,
     Fork,
+}
+
+#[derive(Debug)]
+pub(crate) enum ResumePickerMode {
+    Browse { show_all: bool },
+    Find(String),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -477,6 +484,7 @@ struct SessionPickerViewPersistence {
 }
 
 struct SessionPickerRunOptions {
+    find: Option<(String, find::ContentSearch)>,
     backend_id: crate::backend_id::BackendId,
     cloud_backends: HashSet<BackendId>,
     use_theme_colors: bool,
@@ -551,7 +559,7 @@ pub(crate) async fn run_resume_picker_with_app_servers(
         tui,
         config.cwd.as_path(),
         local_settings,
-        show_all,
+        ResumePickerMode::Browse { show_all },
         backends,
         displayed_owner,
         SessionPickerLaunchContext::Startup,
@@ -567,6 +575,7 @@ pub(crate) async fn run_resume_picker_from_existing_session_with_app_servers(
     host_cwd: Option<&Path>,
     app_servers: ResumePickerAppServers,
     current_thread_id: Option<ThreadId>,
+    mode: ResumePickerMode,
 ) -> Result<SessionSelection> {
     let (backends, displayed_owner) = resume_picker_backends(
         uses_remote_environment,
@@ -589,7 +598,7 @@ pub(crate) async fn run_resume_picker_from_existing_session_with_app_servers(
         tui,
         cwd,
         local_settings,
-        /*show_all*/ false,
+        mode,
         backends,
         filter_owner,
         SessionPickerLaunchContext::ExistingSession {
@@ -603,7 +612,7 @@ async fn run_resume_picker_with_launch_context(
     tui: &mut Tui,
     cwd: &Path,
     local_settings: &crate::local_settings::LocalSettings,
-    show_all: bool,
+    mode: ResumePickerMode,
     app_servers: Vec<AppServerPickerBackend>,
     filter_owner: BackendId,
     launch_context: SessionPickerLaunchContext,
@@ -617,6 +626,18 @@ async fn run_resume_picker_with_launch_context(
     };
     let (bg_tx, bg_rx) = mpsc::unbounded_channel();
     let uses_remote_workspace = app_server.session.uses_remote_workspace();
+    let (show_all, find) = match mode {
+        ResumePickerMode::Browse { show_all } => (show_all, None),
+        ResumePickerMode::Find(query) => {
+            color_eyre::eyre::ensure!(
+                !uses_remote_workspace && !has_multiple_backends,
+                "/find requires local history"
+            );
+            let search =
+                find::ContentSearch::new(app_server.session.request_handle(), bg_tx.clone());
+            (true, Some((query, search)))
+        }
+    };
     let cwd_filter = picker_cwd_filter(
         cwd,
         /*show_all*/ false,
@@ -627,6 +648,7 @@ async fn run_resume_picker_with_launch_context(
     let provider_filter = ProviderFilter::All;
     let runtime_keymap = picker_runtime_keymap(local_settings)?;
     let options = SessionPickerRunOptions {
+        find,
         backend_id: app_server.session.backend_id(),
         cloud_backends: app_servers
             .iter()
@@ -687,6 +709,7 @@ pub async fn run_fork_picker_with_app_server(
     let provider_filter = picker_provider_filter(config, &app_server).await?;
     let runtime_keymap = picker_runtime_keymap(local_settings)?;
     let options = SessionPickerRunOptions {
+        find: None,
         backend_id: app_server.backend_id(),
         cloud_backends: (app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud)
             .then(|| app_server.backend_id())
@@ -782,13 +805,16 @@ async fn run_session_picker_event_loop(
     state.keymap = options.keymap;
     state.launch_context = options.launch_context;
     state.initial_page_mode = options.initial_page_mode;
+    if let Some((query, search)) = options.find {
+        state.find = Some(search);
+        state.query = normalize_pasted_search_query(&query).unwrap_or_default();
+        state.initial_page_mode = PageLoadMode::StoreDefault;
+    }
     state.start_initial_load();
     state.request_frame();
 
     if let Ok(size) = alt.tui.terminal.size() {
-        let list_height = usize::from(layout::areas(Rect::from(size)).list.height);
-        state.update_viewport(list_height, list_viewport_width(size.width));
-        state.ensure_minimum_rows_for_view(list_height);
+        state.prepare_viewport(size);
     }
     draw_picker(alt.tui, &state, alt.tui.terminal.last_known_screen_size)?;
     if state.launch_context == SessionPickerLaunchContext::Startup {
@@ -833,11 +859,7 @@ async fn run_session_picker_event_loop(
                         state.handle_paste(pasted);
                     }
                     TuiEvent::Draw | TuiEvent::Resume | TuiEvent::Resize(_) | TuiEvent::FocusGained => {
-                        let list_width = list_viewport_width(screen_size.width);
-                        let list_height =
-                            usize::from(layout::areas(Rect::from(screen_size)).list.height);
-                        state.update_viewport(list_height, list_width);
-                        state.ensure_minimum_rows_for_view(list_height);
+                        state.prepare_viewport(screen_size);
                         draw_picker(alt.tui, &state, screen_size)?;
                         if state.note_transcript_loading_frame_drawn() {
                             state.open_pending_transcript_if_ready();
@@ -1151,6 +1173,7 @@ impl Drop for AltScreenGuard<'_> {
 }
 
 struct PickerState {
+    find: Option<find::ContentSearch>,
     backend_id: crate::backend_id::BackendId,
     cloud_backends: HashSet<BackendId>,
     clock_format: ClockFormat,
@@ -1377,6 +1400,7 @@ impl PickerState {
         action: SessionPickerAction,
     ) -> Self {
         Self {
+            find: None,
             backend_id,
             cloud_backends: HashSet::new(),
             clock_format: ClockFormat::system(),
@@ -1545,6 +1569,15 @@ impl PickerState {
         .with_copy_on_select_clear_selection(self.copy_on_select_clear_selection);
         if let Overlay::Transcript(view) = &mut overlay {
             view.set_keymap_bindings(&self.keymap);
+            if self.find.is_some()
+                && self
+                    .filtered_rows
+                    .get(self.selected)
+                    .and_then(|row| row.thread_id)
+                    == Some(thread_id)
+            {
+                view.begin_search_with_query(self.query.trim());
+            }
         }
         self.chord_matcher.cancel();
         self.overlay_receipt =
@@ -1692,7 +1725,7 @@ impl PickerState {
                 return Ok(Some(SessionSelection::Exit));
             }
             _ if self.keymap.list.cancel.is_pressed(key) => {
-                if self.query.is_empty() {
+                if self.find.is_some() || self.query.is_empty() {
                     return Ok(Some(SessionSelection::StartFresh));
                 }
                 self.clear_query_preserving_selection();
@@ -1821,6 +1854,9 @@ impl PickerState {
                 }
             KeyEvent {
                 code: KeyCode::Tab, ..
+            } if self.find.is_some() => self.toggle_find_preview(),
+            KeyEvent {
+                code: KeyCode::Tab, ..
             } => {
                 self.focus_next_toolbar_control();
                 self.request_frame();
@@ -1899,6 +1935,19 @@ impl PickerState {
         self.pending_page_down_target = None;
         self.frozen_footer_percent = None;
 
+        if let Some(search) = &mut self.find {
+            search.cancel();
+            search.reset_preview();
+            self.inline_error = None;
+            self.scroll_top = 0;
+            self.expanded_thread_id = None;
+            if self.query.trim().is_empty() {
+                self.search_state = SearchState::Idle;
+                self.request_frame();
+                return;
+            }
+        }
+
         let search_token = if self.query.is_empty() {
             self.search_state = SearchState::Idle;
             None
@@ -1915,7 +1964,7 @@ impl PickerState {
             .start_load(request_token, search_token, mode);
         self.request_frame();
 
-        (self.picker_loader)(PickerLoadRequest::Page(PageLoadRequest {
+        self.request_page(PageLoadRequest {
             filter_owner: self.backend_id,
             cursor: None,
             request_token,
@@ -1927,7 +1976,15 @@ impl PickerState {
             status: self.status,
             provider_filter: self.provider_filter.clone(),
             sort_key: self.sort_key,
-        }));
+        });
+    }
+
+    fn request_page(&mut self, request: PageLoadRequest) {
+        if let Some(search) = &mut self.find {
+            search.load(request, self.query.trim());
+        } else {
+            (self.picker_loader)(PickerLoadRequest::Page(request));
+        }
     }
 
     async fn handle_background_event(
@@ -2003,12 +2060,16 @@ impl PickerState {
                 }
                 let page = match page {
                     Ok(page) => page,
-                    Err(_) if !self.all_rows.is_empty() => {
+                    Err(_) if self.find.is_some() || !self.all_rows.is_empty() => {
                         self.pagination.next_cursor = None;
                         self.pending_page_down_target = None;
                         self.frozen_footer_percent = None;
                         self.search_state = SearchState::Idle;
-                        self.inline_error = Some("Could not load more sessions".to_string());
+                        self.inline_error = Some(if self.find.is_some() {
+                            "Could not search local chats. Edit the query to retry.".into()
+                        } else {
+                            "Could not load more sessions".into()
+                        });
                         self.request_frame();
                         return Ok(None);
                     }
@@ -2201,7 +2262,9 @@ impl PickerState {
             .all_rows
             .iter()
             .filter(|row| self.row_matches_filter(row));
-        if self.query.is_empty() {
+        // The search service matches the full transcript, which may not match
+        // the title, preview, or even the abbreviated excerpt it returns.
+        if self.find.is_some() || self.query.is_empty() {
             self.filtered_rows = base_iter.cloned().collect();
         } else {
             let q = self.query.to_lowercase();
@@ -2250,6 +2313,10 @@ impl PickerState {
             return;
         }
         self.query = new_query;
+        if self.find.is_some() {
+            self.start_initial_load();
+            return;
+        }
         self.selected = 0;
         self.apply_filter();
         if self.query.is_empty() {
@@ -2322,6 +2389,14 @@ impl PickerState {
             return;
         }
         let viewport_rows = self.view_rows.unwrap_or(usize::MAX).max(1);
+        if self.find.is_some() {
+            // /find pages in whole results. The preview never changes a result's height.
+            self.scroll_top = self
+                .scroll_top
+                .min(self.selected)
+                .max((self.selected + 1).saturating_sub(viewport_rows));
+            return;
+        }
         if self.selected < self.scroll_top {
             self.scroll_top = self.selected;
         }
@@ -2340,12 +2415,14 @@ impl PickerState {
         if self.pagination.is_loading() || self.pagination.next_cursor.is_none() {
             return;
         }
-        let rendered_rows = if self.filtered_rows.is_empty() {
-            0
-        } else {
-            self.rendered_height_between(/*start*/ 0, self.filtered_rows.len() - 1)
-        };
-        if rendered_rows >= self.available_content_rows(minimum_rows) {
+        if self.find.is_some() {
+            if self.filtered_rows.len() >= minimum_rows {
+                return;
+            }
+        } else if !self.filtered_rows.is_empty()
+            && self.rendered_height_between(0, self.filtered_rows.len() - 1)
+                >= self.available_content_rows(minimum_rows)
+        {
             return;
         }
         if let Some(token) = self.search_state.active_token() {
@@ -2353,6 +2430,19 @@ impl PickerState {
         } else {
             self.load_more_if_needed(LoadTrigger::Scroll);
         }
+    }
+
+    fn prepare_viewport(&mut self, size: Size) {
+        let (rows, width) = if self.find.is_some() {
+            self.prepare_find_viewport(Rect::from(size))
+        } else {
+            (
+                usize::from(layout::areas(Rect::from(size)).list.height),
+                list_viewport_width(size.width),
+            )
+        };
+        self.update_viewport(rows, width);
+        self.ensure_minimum_rows_for_view(rows);
     }
 
     fn update_viewport(&mut self, rows: usize, width: u16) {
@@ -2388,7 +2478,7 @@ impl PickerState {
             .start_load(request_token, search_token, mode);
         self.request_frame();
 
-        (self.picker_loader)(PickerLoadRequest::Page(PageLoadRequest {
+        self.request_page(PageLoadRequest {
             filter_owner: self.backend_id,
             cursor: Some(cursor),
             request_token,
@@ -2400,10 +2490,13 @@ impl PickerState {
             status: self.status,
             provider_filter: self.provider_filter.clone(),
             sort_key: self.sort_key,
-        }));
+        });
     }
 
     fn freeze_footer_percent(&mut self) {
+        if self.find.is_some() {
+            return;
+        }
         let list_height = self.view_rows.unwrap_or_default().min(u16::MAX as usize) as u16;
         self.frozen_footer_percent = Some(picker_footer_scroll_percent(self, list_height));
     }
@@ -2480,6 +2573,10 @@ impl PickerState {
     }
 
     async fn toggle_density(&mut self) {
+        if self.find.is_some() {
+            // Search results have a fixed layout, independent of the /resume preference.
+            return;
+        }
         self.density = self.density.toggle();
         self.ensure_selected_visible();
         if let Err(err) = self.persist_density().await {
@@ -2504,6 +2601,10 @@ impl PickerState {
     }
 
     fn toggle_selected_expansion(&mut self) {
+        if self.find.is_some() {
+            self.toggle_find_preview();
+            return;
+        }
         let Some(row) = self.filtered_rows.get(self.selected) else {
             return;
         };
@@ -2517,6 +2618,11 @@ impl PickerState {
             return;
         }
         self.expanded_thread_id = Some((backend_id, thread_id));
+        self.load_preview(backend_id, thread_id);
+        self.request_frame();
+    }
+
+    fn load_preview(&mut self, backend_id: BackendId, thread_id: ThreadId) {
         if let std::collections::hash_map::Entry::Vacant(e) =
             self.transcript_previews.entry((backend_id, thread_id))
         {
@@ -2526,7 +2632,6 @@ impl PickerState {
                 thread_id,
             });
         }
-        self.request_frame();
     }
 
     fn rendered_height_between(&self, start: usize, end_inclusive: usize) -> usize {
@@ -2725,7 +2830,11 @@ fn draw_picker(tui: &mut Tui, state: &PickerState, screen_size: Size) -> std::io
         .chord_matcher
         .guide(&state.keymap.chords, &state.requester);
     tui.draw_with_shortcut_hud(screen_size.height, hud, |frame| {
-        layout::render(frame, state)
+        if let Some(search) = &state.find {
+            search.render(frame, state);
+        } else {
+            layout::render(frame, state);
+        }
     })
 }
 

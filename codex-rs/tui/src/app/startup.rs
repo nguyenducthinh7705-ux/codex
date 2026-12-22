@@ -1466,7 +1466,7 @@ See the Codex keymap documentation for supported actions and examples."
             } else {
                 None
             },
-            pending_open_resume_picker: false,
+            pending_open_resume_picker: None,
             pending_working_directory_change: None,
             pending_start_managed_worktree: None,
             pending_managed_worktree_creation: false,
@@ -1861,8 +1861,7 @@ See the Codex keymap documentation for supported actions and examples."
                 }) {
                     app.reconnect.cloud_resume = None;
                 }
-                if app.pending_open_resume_picker && app.resume_picker_ready() {
-                    app.pending_open_resume_picker = false;
+                if app.pending_open_resume_picker.is_some() && app.resume_picker_ready() {
                     match Box::pin(app.open_resume_picker_for_backends(tui, &mut backends)).await {
                         Ok(AppRunControl::Continue) => {}
                         Ok(AppRunControl::Exit(reason)) => break Ok(reason),

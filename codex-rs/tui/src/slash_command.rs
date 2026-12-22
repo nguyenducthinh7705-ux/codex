@@ -34,6 +34,7 @@ pub enum SlashCommand {
     Archive,
     Delete,
     Resume,
+    Find,
     Fork,
     Worktree,
     App,
@@ -105,6 +106,7 @@ impl SlashCommand {
             SlashCommand::Review => "review my current changes and find issues",
             SlashCommand::Rename => "rename the current thread",
             SlashCommand::Resume => "resume a saved chat",
+            SlashCommand::Find => "search messages in saved local chats",
             SlashCommand::Archive => "archive this session",
             SlashCommand::Delete => "permanently delete this session",
             SlashCommand::Clear => "clear the terminal and start a new chat",
@@ -206,6 +208,7 @@ impl SlashCommand {
                 | SlashCommand::Side
                 | SlashCommand::Btw
                 | SlashCommand::Resume
+                | SlashCommand::Find
                 | SlashCommand::Rc
         )
     }
@@ -236,7 +239,10 @@ impl SlashCommand {
     /// Whether dispatch needs thread state to validate this command before consuming its draft.
     /// The composer must defer busy-state rejection and draft clearing for these commands.
     pub(crate) fn requires_dispatch_validation(self) -> bool {
-        matches!(self, Self::Fork | Self::Review | Self::New | Self::Resume)
+        matches!(
+            self,
+            Self::Fork | Self::Review | Self::New | Self::Resume | Self::Find
+        )
     }
 
     /// Commands the TUI can handle locally while disconnected from its app server.
@@ -254,6 +260,7 @@ impl SlashCommand {
             SlashCommand::New
                 | SlashCommand::Clear
                 | SlashCommand::Resume
+                | SlashCommand::Find
                 | SlashCommand::Dot
                 | SlashCommand::Agents
                 | SlashCommand::MultiAgents
@@ -274,6 +281,7 @@ impl SlashCommand {
     pub fn available_during_task(self) -> bool {
         match self {
             SlashCommand::Delete
+            | SlashCommand::Find
             | SlashCommand::Fork
             | SlashCommand::Worktree
             | SlashCommand::Init

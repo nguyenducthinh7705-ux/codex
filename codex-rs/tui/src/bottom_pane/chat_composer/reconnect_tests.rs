@@ -182,6 +182,7 @@ fn unavailable_thread_dispatches_recovery_and_local_commands() {
         SlashCommand::New,
         SlashCommand::Clear,
         SlashCommand::Resume,
+        SlashCommand::Find,
         SlashCommand::Agents,
         SlashCommand::MultiAgents,
         SlashCommand::Quit,
@@ -214,7 +215,9 @@ fn unavailable_thread_dispatches_recovery_and_local_commands() {
             InputResult::Command(command),
         );
         let draft = match command {
-            SlashCommand::New | SlashCommand::Resume => format!("/{}", command.command()),
+            SlashCommand::New | SlashCommand::Resume | SlashCommand::Find => {
+                format!("/{}", command.command())
+            }
             _ => String::new(),
         };
         assert_eq!(composer.current_text(), draft);
@@ -494,6 +497,7 @@ fn unavailable_thread_dispatches_inline_commands_with_configured_submit_key() {
         ("/new recovery", SlashCommand::New, "recovery"),
         ("/clear recovery", SlashCommand::Clear, "recovery"),
         ("/resume saved", SlashCommand::Resume, "saved"),
+        ("/find refresh token", SlashCommand::Find, "refresh token"),
         ("/raw on", SlashCommand::Raw, "on"),
     ] {
         let (mut composer, _) = new_test_composer();

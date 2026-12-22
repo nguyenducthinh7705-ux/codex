@@ -358,6 +358,12 @@ impl TranscriptOverlay {
         self.view.begin_search();
     }
 
+    /// Open a fresh transcript on the search phrase that selected the chat.
+    pub(crate) fn begin_search_with_query(&mut self, query: &str) {
+        self.view.begin_search();
+        self.view.paste_search(query);
+    }
+
     pub(crate) fn begin_select_mode(&mut self) {
         self.pending_select_mode = true;
     }

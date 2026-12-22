@@ -1,6 +1,7 @@
 //! In-app session picker transitions, preserving per-thread input and the view on cancellation.
 
 use super::*;
+use crate::resume_picker::ResumePickerMode;
 use futures::FutureExt;
 
 impl App {
@@ -61,19 +62,39 @@ impl App {
     ) -> Result<AppRunControl> {
         let displayed_owner = self.selected_backend_id();
         let displayed_session = backends.registered_slot(displayed_owner);
-        let sessions = backends.picker_views();
+        let mode = self
+            .pending_open_resume_picker
+            .take()
+            .unwrap_or(ResumePickerMode::Browse { show_all: false });
+        // Never send a local history query to a Cloud or remote workspace.
+        let sessions = match &mode {
+            ResumePickerMode::Browse { .. } => backends.picker_views(),
+            ResumePickerMode::Find(_) => {
+                let Some(local) = backends.local_slot() else {
+                    self.add_session_picker_error(
+                        "Connect to a local Codex session to use /find.".into(),
+                    );
+                    self.chat_widget.maybe_send_next_queued_input();
+                    return Ok(AppRunControl::Continue);
+                };
+                vec![backends.session_at(local).request_view()]
+            }
+        };
         let Some(first) = sessions.first() else {
             self.add_session_picker_error("No session backends are available.".into());
             self.chat_widget.maybe_send_next_queued_input();
             return Ok(AppRunControl::Continue);
         };
-        let (picker_owner, current_thread_id) = if backends.is_listening(displayed_owner) {
+        let (picker_owner, current_thread_id) = if sessions
+            .iter()
+            .any(|session| session.backend_id() == displayed_owner)
+        {
             (
                 displayed_owner,
                 self.root_thread_id().or(self.current_displayed_thread_id()),
             )
         } else {
-            // The disconnected thread does not belong to the fallback backend.
+            // A disconnected or excluded thread does not belong to the picker backend.
             (first.backend_id(), None)
         };
         self.cancel_cloud_selection();
@@ -110,6 +131,7 @@ impl App {
                 host_cwd.as_deref(),
                 sources,
                 current_thread_id,
+                mode,
             );
         let selection = {
             tokio::pin!(resume_picker);

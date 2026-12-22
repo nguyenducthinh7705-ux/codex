@@ -2188,7 +2188,10 @@ async fn cloud_async_question_reply_uses_cloud_admission() -> Result<()> {
             let mut tui = crate::tui::test_support::make_test_tui()?;
             app.handle_event(&mut tui, &mut server, AppEvent::OpenResumePicker)
                 .await?;
-            assert!(std::mem::take(&mut app.pending_open_resume_picker));
+            assert!(matches!(
+                app.pending_open_resume_picker.take(),
+                Some(crate::resume_picker::ResumePickerMode::Browse { show_all: false })
+            ));
             let command = commands.recv().await.unwrap();
             let CloudOperation::ResumeDisconnectedThread {
                 thread_id,
@@ -2460,7 +2463,7 @@ async fn cloud_async_question_reply_uses_cloud_admission() -> Result<()> {
                 }
                 chat.handle_key_event(KeyCode::Esc.into());
             }
-            assert!(!app.pending_open_resume_picker);
+            assert!(app.pending_open_resume_picker.is_none());
             let events: Vec<_> = std::iter::from_fn(|| app_events.try_recv().ok()).collect();
             if native {
                 assert_eq!(tui.terminal.viewport_area.y, 4);
@@ -6208,6 +6211,65 @@ async fn cloud_resume_with_current_directory_needs_no_cwd_override() -> Result<(
         (config.cwd, local_settings.tui.resume_cwd),
         (app.config.cwd.clone(), Some(ResumeCwdMode::Current))
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn find_only_queries_local_history_even_when_viewing_cloud() -> Result<()> {
+    use crate::app::agents_overview::tests::overview_session_stub;
+    use crate::app::backend_sessions::BackendSessions;
+    use crate::backend_id::BackendId;
+    use codex_app_server_client::CloudOperation;
+
+    for local_available in [true, false] {
+        let (mut app, _events, _) = make_test_app_with_channels().await;
+        let cloud_id = BackendId::new();
+        let (cloud, mut cloud_requests, _cloud_events) =
+            overview_session_stub(cloud_id, crate::ThreadParamsMode::Cloud);
+        let (local, mut local_requests, _local_events) =
+            overview_session_stub(BackendId::new(), crate::ThreadParamsMode::Embedded);
+        let mut backends = BackendSessions::from_initial(
+            cloud,
+            if local_available {
+                vec![local]
+            } else {
+                Vec::new()
+            },
+        );
+        app.bind_test_backend(cloud_id);
+        app.app_server_target = AppServerTarget::Cloud;
+        let mut tui = crate::tui::test_support::make_test_tui()?;
+        tui.set_alt_screen_enabled(false);
+        tui.pause_events();
+        let displayed = backends.registered_slot(cloud_id);
+        app.handle_event(
+            &mut tui,
+            backends.session_at_mut(displayed),
+            AppEvent::OpenFindPicker("local phrase".into()),
+        )
+        .await?;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                result = app.open_resume_picker_for_backends(&mut tui, &mut backends) => {
+                    assert!(!local_available);
+                    assert!(matches!(result, Ok(AppRunControl::Continue)));
+                }
+                _ = cloud_requests.recv() => panic!("unexpected Cloud request"),
+                command = local_requests.recv(), if local_available => {
+                    let CloudOperation::Request(request) = command.unwrap().operation else {
+                        panic!("expected a local request");
+                    };
+                    let ClientRequest::ThreadSearch { params, .. } = *request else {
+                        panic!("expected thread/search");
+                    };
+                    assert_eq!(params.search_term, "local phrase");
+                    assert!(params.current_account_only);
+                }
+            }
+        })
+        .await?;
+        assert!(cloud_requests.try_recv().is_err());
+    }
     Ok(())
 }
 
